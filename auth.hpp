@@ -19,8 +19,6 @@
 #include <climits>
 #include <ws2tcpip.h>
 
-#define CURL_STATICLIB 
-
 #include <string>
 #include <algorithm>
 #include <cctype>
@@ -67,17 +65,23 @@ namespace keyauth_detail {
 inline bool auth_window_fresh(long long sealed, long long current) {
     return sealed > 0 && current >= sealed && current - sealed <= 2;
 }
+// The signature timestamp header as unix seconds: 10 digits of seconds or 13 of milliseconds; 0 otherwise.
+inline long long timestamp_seconds(const std::string& timestamp) {
+    if ((timestamp.size() != 10 && timestamp.size() != 13) ||
+        !std::all_of(timestamp.begin(), timestamp.end(),
+                     [](unsigned char c) { return c >= '0' && c <= '9'; }))
+        return 0;
+    const long long value = std::stoll(timestamp);
+    return timestamp.size() == 13 ? value / 1000 : value;
+}
+
 enum class PayloadResult { valid, timestamp_format, timestamp_skew, sodium_init,
                            signature_format, public_key_format, invalid_signature };
 inline PayloadResult verify_payload(const std::string& signature,
     const std::string& timestamp, const std::string& body,
     const std::string& public_key, long long now_seconds) {
-    if ((timestamp.size() != 10 && timestamp.size() != 13) ||
-        !std::all_of(timestamp.begin(), timestamp.end(),
-                     [](unsigned char c) { return c >= '0' && c <= '9'; }))
-        return PayloadResult::timestamp_format;
-    long long seconds = std::stoll(timestamp);
-    if (timestamp.size() == 13) seconds /= 1000;
+    const long long seconds = timestamp_seconds(timestamp);
+    if (seconds == 0) return PayloadResult::timestamp_format;
     if (std::llabs(now_seconds - seconds) > 120) return PayloadResult::timestamp_skew;
     if (sodium_init() < 0) return PayloadResult::sodium_init;
     unsigned char sig[crypto_sign_BYTES] = {};
@@ -387,6 +391,14 @@ namespace KeyAuth {
         using std::runtime_error::runtime_error;
     };
 
+    // The request never got an answer (DNS, connect, TLS, timeout): nothing reached the server,
+    // so the same request can be sent again. code says which, for a message in the app's own language.
+    class transport_error : public request_error {
+    public:
+        transport_error(const std::string& message, CURLcode code) : request_error(message), code(code) {}
+        CURLcode code;
+    };
+
 	class api {
 	public:
 
@@ -404,6 +416,13 @@ namespace KeyAuth {
 		void init();
 		void check(bool check_paid = false);
         bool authenticated(bool require_paid = false) const;
+        // False once the server refused the session (heartbeat or check) or after logout. Lock-free, so it
+        // can be asked every frame; authenticated() waits for any request in flight.
+        bool session_alive() const noexcept { return LoggedIn.load(); }
+        // Held around every request and every change to response, user_data and app_data, the library's
+        // heartbeat included. Hold it across a call and the reads of what it left there, or the heartbeat can
+        // replace them in between. Recursive, so the calls made while holding it take it again.
+        std::recursive_timed_mutex& request_mutex() const noexcept { return api_mutex_; }
 		void log(std::string msg);
 		void license(std::string key, std::string code = "");
 		std::string var(std::string varid);
@@ -495,6 +514,7 @@ namespace KeyAuth {
 			bool success{};
 			std::string message;
 			bool isPaid{};
+			long long server_timestamp{};
 		};
 
 		bool activate = false;
@@ -527,13 +547,24 @@ namespace KeyAuth {
 		// Optional in-memory string protection. When enabled, public fields like
 		// name/ownerid/version/url/path are wiped and only decrypted on demand.
 		void enable_secure_strings(bool enable = true);
+
+		// Optional UTC clock offset (server_utc - local_utc) for environments where
+		// system time cannot be modified (e.g. non-admin cybercafes).
+		void set_clock_offset(long long seconds) { clock_offset_seconds_ = seconds; }
+		long long get_clock_offset() const { return clock_offset_seconds_; }
+
+		// Optional per-request timeouts (seconds).
+		void set_timeouts(long connect_sec, long request_sec) {
+			connect_timeout_seconds_ = connect_sec > 0 ? connect_sec : 1L;
+			request_timeout_seconds_ = request_sec > 0 ? request_sec : 1L;
+		}
 	private:
 
         void checkInit();
         void start_heartbeat();
         bool initialized = false;
         std::atomic<bool> LoggedIn{false};
-        mutable std::recursive_mutex api_mutex_;
+        mutable std::recursive_timed_mutex api_mutex_;
         std::mutex heartbeat_mutex_;
         std::condition_variable heartbeat_cv_;
         bool heartbeat_stop_ = false;
@@ -574,6 +605,10 @@ namespace KeyAuth {
         std::array<unsigned char, crypto_shorthash_KEYBYTES> auth_seal_key_{};
 		std::atomic<long long> auth_window_{ 0 };
 		std::atomic<uint64_t> auth_seal_{ 0 };
+		void* curl_handle_ = nullptr;
+		long long clock_offset_seconds_ = 0;
+		long connect_timeout_seconds_ = 15L;
+		long request_timeout_seconds_ = 60L;
 		
 
 		void load_user_data(nlohmann::json data) {
@@ -610,11 +645,14 @@ namespace KeyAuth {
 		}
 
 		void load_app_data(nlohmann::json data) {
-			api::app_data.numUsers = data[XorStr("numUsers")];
-			api::app_data.numOnlineUsers = data[XorStr("numOnlineUsers")];
-			api::app_data.numKeys = data[XorStr("numKeys")];
-			api::app_data.version = data[XorStr("version")];
-			api::app_data.customerPanelLink = data[XorStr("customerPanelLink")];
+			if (!data.is_object()) return;
+			api::app_data.numUsers = keyauth_detail::json_text(data, std::string(XorStr("numUsers")));
+			api::app_data.numOnlineUsers = keyauth_detail::json_text(data, std::string(XorStr("numOnlineUsers")));
+			api::app_data.numKeys = keyauth_detail::json_text(data, std::string(XorStr("numKeys")));
+			api::app_data.version = keyauth_detail::json_text(data, std::string(XorStr("version")));
+			api::app_data.customerPanelLink = keyauth_detail::json_text(data, std::string(XorStr("customerPanelLink")));
+			if (data.contains("download") && data["download"].is_string())
+				api::app_data.downloadLink = keyauth_detail::json_text(data, "download");
 		}
 
 		void load_response_data(nlohmann::json data) {

@@ -10,7 +10,9 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 
+#ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS
+#endif
 
 #define KA_EXIT(code) throw KeyAuth::request_error("KeyAuth operation rejected (code " + std::to_string(code) + ").")
 
@@ -95,7 +97,7 @@
 
 static std::string hexDecode(const std::string& hex);
 std::string get_str_between_two_str(const std::string& s, const std::string& start_delim, const std::string& stop_delim);
-int VerifyPayload(std::string signature, std::string timestamp, std::string body);
+int VerifyPayload(std::string signature, std::string timestamp, std::string body, long long clock_offset_seconds);
 
 std::string checksum();
 [[noreturn]] void error(std::string message);
@@ -123,8 +125,6 @@ static uint32_t rolling_crc32(const uint8_t* data, size_t len, size_t window = 6
  
 inline void secure_zero(std::string& value) noexcept;
 inline void securewipe(std::string& value) noexcept;
-std::string seed;
-void cleanUpSeedData(const std::string& seed);
 thread_local std::string signature;
 thread_local std::string signatureTimestamp;
 
@@ -285,29 +285,29 @@ std::string KeyAuth::api::protect_field(const std::string& in, bool encrypt) con
 }
 
 std::string KeyAuth::api::get_name() const {
-    std::lock_guard<std::recursive_mutex> lock(api_mutex_);
+    std::lock_guard<std::recursive_timed_mutex> lock(api_mutex_);
     return secure_strings_enabled_ ? protect_field(name_enc_, false) : name;
 }
 std::string KeyAuth::api::get_ownerid() const {
-    std::lock_guard<std::recursive_mutex> lock(api_mutex_);
+    std::lock_guard<std::recursive_timed_mutex> lock(api_mutex_);
     return secure_strings_enabled_ ? protect_field(ownerid_enc_, false) : ownerid;
 }
 std::string KeyAuth::api::get_version() const {
-    std::lock_guard<std::recursive_mutex> lock(api_mutex_);
+    std::lock_guard<std::recursive_timed_mutex> lock(api_mutex_);
     return secure_strings_enabled_ ? protect_field(version_enc_, false) : version;
 }
 std::string KeyAuth::api::get_url() const {
-    std::lock_guard<std::recursive_mutex> lock(api_mutex_);
+    std::lock_guard<std::recursive_timed_mutex> lock(api_mutex_);
     return secure_strings_enabled_ ? protect_field(url_enc_, false) : url;
 }
 std::string KeyAuth::api::get_path() const {
-    std::lock_guard<std::recursive_mutex> lock(api_mutex_);
+    std::lock_guard<std::recursive_timed_mutex> lock(api_mutex_);
     return secure_strings_enabled_ ? protect_field(path_enc_, false) : path;
 }
 
 void KeyAuth::api::enable_secure_strings(bool enable)
 {
-    std::lock_guard<std::recursive_mutex> api_lock(api_mutex_);
+    std::lock_guard<std::recursive_timed_mutex> api_lock(api_mutex_);
     if (enable) {
         if (secure_strings_enabled_)
             return;
@@ -372,7 +372,7 @@ uint64_t KeyAuth::api::compute_auth_seal(uint64_t nonce, long long window) const
 bool KeyAuth::api::has_active_subscription() const
 {
     const auto now = std::chrono::duration_cast<std::chrono::seconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count();
+        std::chrono::system_clock::now().time_since_epoch()).count() + clock_offset_seconds_;
     for (const auto& sub : user_data.subscriptions) {
         if (sub.name.empty() || sub.expiry.empty())
             continue;
@@ -436,7 +436,7 @@ void KeyAuth::api::refresh_auth_runtime()
 
 bool KeyAuth::api::authenticated(bool require_paid) const
 {
-    std::lock_guard<std::recursive_mutex> api_lock(api_mutex_);
+    std::lock_guard<std::recursive_timed_mutex> api_lock(api_mutex_);
     return initialized && local_auth_valid(require_paid);
 }
 
@@ -631,7 +631,7 @@ struct ScopeWipe final {
 
 void KeyAuth::api::init()
 {
-    std::lock_guard<std::recursive_mutex> api_lock(api_mutex_);
+    std::lock_guard<std::recursive_timed_mutex> api_lock(api_mutex_);
     if (initialized) return;
     static const CURLcode curl_init_result = curl_global_init(CURL_GLOBAL_DEFAULT);
     if (curl_init_result != CURLE_OK) throw request_error("CURL global initialization failed.");
@@ -682,9 +682,9 @@ void KeyAuth::api::init()
     }
 
     std::hash<int> hasher;
-    int expectedHash = hasher(42);
+    const size_t expectedHash = hasher(42);
 
-    int result = VerifyPayload(signature, signatureTimestamp, response);
+    int result = VerifyPayload(signature, signatureTimestamp, response, clock_offset_seconds_);
     if ((hasher(result ^ 0xA5A5) & 0xFFFF) == (expectedHash & 0xFFFF))
     {
         auto json = response_decoder.parse(response);
@@ -714,17 +714,13 @@ void KeyAuth::api::init()
             }
             else if (json[(XorStr("message"))] == XorStr("invalidver"))
             {
-                std::string dl = json[(XorStr("download"))];
-                api::app_data.downloadLink = json[XorStr("download")];
-                if (dl == "")
-                {
-                    MessageBoxA(0, XorStr("Version in the loader does match the one on the dashboard, and the download link on dashboard is blank.\n\nTo fix this, either fix the loader so it matches the version on the dashboard. Or if you intended for it to have different versions, update the download link on dashboard so it will auto-update correctly.").c_str(), NULL, MB_ICONERROR);
-                }
-                else
-                {
-                    ShellExecuteA(0, XorStr("open").c_str(), dl.c_str(), 0, 0, SW_SHOWNORMAL);
-                }
-                KA_EXIT(0);
+                const std::string key_download = XorStr("download");
+                std::string dl = json.contains(key_download) && json[key_download].is_string()
+                    ? json[key_download].get<std::string>() : std::string();
+                api::app_data.downloadLink = dl;
+                this->response.success = false;
+                this->response.message = XorStr("invalidver");
+                return;
             }
         }
         else {
@@ -757,7 +753,7 @@ size_t header_callback(char* buffer, size_t size, size_t nitems, void* userdata)
 
 void KeyAuth::api::login(std::string username, std::string password, std::string code)
 {
-    std::lock_guard<std::recursive_mutex> api_lock(api_mutex_);
+    std::lock_guard<std::recursive_timed_mutex> api_lock(api_mutex_);
     checkInit();
     ScopeWipe wipe_user(username);
     ScopeWipe wipe_pass(password);
@@ -776,8 +772,8 @@ void KeyAuth::api::login(std::string username, std::string password, std::string
     auto response = req(data, get_url());
     //std::cout << "[DEBUG] Login response: " << response << std::endl;
     std::hash<int> hasher;
-    int expectedHash = hasher(42);
-    int result = VerifyPayload(signature, signatureTimestamp, response);
+    const size_t expectedHash = hasher(42);
+    int result = VerifyPayload(signature, signatureTimestamp, response, clock_offset_seconds_);
     if ((hasher(result ^ 0xA5A5) & 0xFFFF) == (expectedHash & 0xFFFF))
     {
         auto json = response_decoder.parse(response);
@@ -863,7 +859,7 @@ bool KeyAuth::api::finish_email_login(const nlohmann::json& reply, const std::st
 
 void KeyAuth::api::login_email(std::string email, std::string password, std::string code)
 {
-    std::lock_guard<std::recursive_mutex> lock(api_mutex_);
+    std::lock_guard<std::recursive_timed_mutex> lock(api_mutex_);
     checkInit();
     ScopeWipe wipe_email(email), wipe_password(password), wipe_code(code);
     reset_auth_runtime();
@@ -876,7 +872,7 @@ void KeyAuth::api::login_email(std::string email, std::string password, std::str
 
 void KeyAuth::api::email_otp_send(std::string email)
 {
-    std::lock_guard<std::recursive_mutex> lock(api_mutex_);
+    std::lock_guard<std::recursive_timed_mutex> lock(api_mutex_);
     checkInit();
     ScopeWipe wipe_email(email);
     reset_auth_runtime();
@@ -888,7 +884,7 @@ void KeyAuth::api::email_otp_send(std::string email)
 
 void KeyAuth::api::email_otp_verify(std::string email, std::string code)
 {
-    std::lock_guard<std::recursive_mutex> lock(api_mutex_);
+    std::lock_guard<std::recursive_timed_mutex> lock(api_mutex_);
     checkInit();
     ScopeWipe wipe_email(email), wipe_code(code);
     reset_auth_runtime();
@@ -900,7 +896,7 @@ void KeyAuth::api::email_otp_verify(std::string email, std::string code)
 
 void KeyAuth::api::magic_link_send(std::string email)
 {
-    std::lock_guard<std::recursive_mutex> lock(api_mutex_);
+    std::lock_guard<std::recursive_timed_mutex> lock(api_mutex_);
     checkInit();
     ScopeWipe wipe_email(email);
     reset_auth_runtime();
@@ -917,14 +913,14 @@ void KeyAuth::api::magic_link_send(std::string email)
 
 bool KeyAuth::api::magic_link_pending() const
 {
-    std::lock_guard<std::recursive_mutex> lock(api_mutex_);
+    std::lock_guard<std::recursive_timed_mutex> lock(api_mutex_);
     return !magic_link_email_.empty() &&
         std::chrono::steady_clock::now() - magic_link_started_ < std::chrono::minutes(15);
 }
 
 bool KeyAuth::api::magic_link_check()
 {
-    std::lock_guard<std::recursive_mutex> lock(api_mutex_);
+    std::lock_guard<std::recursive_timed_mutex> lock(api_mutex_);
     checkInit();
     response.success = false;
     if (!magic_link_pending()) {
@@ -950,7 +946,7 @@ bool KeyAuth::api::magic_link_check()
 
 void KeyAuth::api::chatget(std::string channel)
 {
-    std::lock_guard<std::recursive_mutex> api_lock(api_mutex_);
+    std::lock_guard<std::recursive_timed_mutex> api_lock(api_mutex_);
     checkInit();
     ScopeWipe wipe_channel(channel);
 
@@ -968,7 +964,7 @@ void KeyAuth::api::chatget(std::string channel)
 
 bool KeyAuth::api::chatsend(std::string message, std::string channel)
 {
-    std::lock_guard<std::recursive_mutex> api_lock(api_mutex_);
+    std::lock_guard<std::recursive_timed_mutex> api_lock(api_mutex_);
     checkInit();
     ScopeWipe wipe_message(message);
     ScopeWipe wipe_channel(channel);
@@ -989,7 +985,7 @@ bool KeyAuth::api::chatsend(std::string message, std::string channel)
 
 void KeyAuth::api::changeUsername(std::string newusername)
 {
-    std::lock_guard<std::recursive_mutex> api_lock(api_mutex_);
+    std::lock_guard<std::recursive_timed_mutex> api_lock(api_mutex_);
     checkInit();
     ScopeWipe wipe_user(newusername);
 
@@ -1002,8 +998,8 @@ void KeyAuth::api::changeUsername(std::string newusername)
 
     auto response = req(data, get_url());
     std::hash<int> hasher;
-    int expectedHash = hasher(42);
-    int result = VerifyPayload(signature, signatureTimestamp, response);
+    const size_t expectedHash = hasher(42);
+    int result = VerifyPayload(signature, signatureTimestamp, response, clock_offset_seconds_);
     if ((hasher(result ^ 0xA5A5) & 0xFFFF) == (expectedHash & 0xFFFF))
     {
 
@@ -1032,7 +1028,7 @@ void KeyAuth::api::changeUsername(std::string newusername)
 
 KeyAuth::api::Tfa& KeyAuth::api::enable2fa(std::string code)
 {
-    std::lock_guard<std::recursive_mutex> api_lock(api_mutex_);
+    std::lock_guard<std::recursive_timed_mutex> api_lock(api_mutex_);
     checkInit();
 
    KeyAuth::api::activate = true;
@@ -1062,7 +1058,7 @@ KeyAuth::api::Tfa& KeyAuth::api::enable2fa(std::string code)
 
 KeyAuth::api::Tfa& KeyAuth::api::disable2fa(std::string code)
 {
-    std::lock_guard<std::recursive_mutex> api_lock(api_mutex_);
+    std::lock_guard<std::recursive_timed_mutex> api_lock(api_mutex_);
     checkInit();
     
     KeyAuth::api::activate = false;
@@ -1132,7 +1128,7 @@ KeyAuth::api::Tfa& KeyAuth::api::Tfa::handleInput(KeyAuth::api& instance) {
 
 void KeyAuth::api::web_login()
 {
-    std::lock_guard<std::recursive_mutex> api_lock(api_mutex_);
+    std::lock_guard<std::recursive_timed_mutex> api_lock(api_mutex_);
     checkInit();
 
     // from https://perpetualprogrammers.wordpress.com/2016/05/22/the-http-server-api/
@@ -1294,8 +1290,7 @@ void KeyAuth::api::web_login()
         // wprintf(L"    Path: %ws\n", pRequest->CookedUrl.pAbsPath);
         // wprintf(L"    Query: %ws\n", pRequest->CookedUrl.pQueryString);
 
-        std::wstring ws(pRequest->CookedUrl.pQueryString);
-        std::string myVarS = std::string(ws.begin(), ws.end());
+        std::string myVarS = wide_to_utf8(pRequest->CookedUrl.pQueryString);
         std::string user = get_str_between_two_str(myVarS, "?user=", "&");
         std::string token = get_str_between_two_str(myVarS, "&token=", "");
 
@@ -1356,8 +1351,8 @@ void KeyAuth::api::web_login()
         auto resp = req(data, get_url());
 
         std::hash<int> hasher;
-        int expectedHash = hasher(42);
-        int result = VerifyPayload(signature, signatureTimestamp, resp);
+        const size_t expectedHash = hasher(42);
+        int result = VerifyPayload(signature, signatureTimestamp, resp, clock_offset_seconds_);
         if ((hasher(result ^ 0xA5A5) & 0xFFFF) == (expectedHash & 0xFFFF))
         {
             auto json = response_decoder.parse(resp);
@@ -1450,7 +1445,7 @@ void KeyAuth::api::web_login()
 
 void KeyAuth::api::button(std::string button)
 {
-    std::lock_guard<std::recursive_mutex> api_lock(api_mutex_);
+    std::lock_guard<std::recursive_timed_mutex> api_lock(api_mutex_);
     checkInit();
     ScopeWipe wipe_button(button);
 
@@ -1567,7 +1562,7 @@ void KeyAuth::api::button(std::string button)
 }
 
 void KeyAuth::api::regstr(std::string username, std::string password, std::string key, std::string email) {
-    std::lock_guard<std::recursive_mutex> api_lock(api_mutex_);
+    std::lock_guard<std::recursive_timed_mutex> api_lock(api_mutex_);
     checkInit();
     ScopeWipe wipe_user(username);
     ScopeWipe wipe_pass(password);
@@ -1588,8 +1583,8 @@ void KeyAuth::api::regstr(std::string username, std::string password, std::strin
     auto response = req(data, get_url());
 
     std::hash<int> hasher;
-    int expectedHash = hasher(42);
-    int result = VerifyPayload(signature, signatureTimestamp, response);
+    const size_t expectedHash = hasher(42);
+    int result = VerifyPayload(signature, signatureTimestamp, response, clock_offset_seconds_);
     if ((hasher(result ^ 0xA5A5) & 0xFFFF) == (expectedHash & 0xFFFF))
     {
         auto json = response_decoder.parse(response);
@@ -1629,7 +1624,7 @@ void KeyAuth::api::regstr(std::string username, std::string password, std::strin
 }
 
 void KeyAuth::api::upgrade(std::string username, std::string key) {
-    std::lock_guard<std::recursive_mutex> api_lock(api_mutex_);
+    std::lock_guard<std::recursive_timed_mutex> api_lock(api_mutex_);
     checkInit();
     ScopeWipe wipe_user(username);
     ScopeWipe wipe_key(key);
@@ -1644,8 +1639,8 @@ void KeyAuth::api::upgrade(std::string username, std::string key) {
     auto response = req(data, get_url());
 
     std::hash<int> hasher;
-    int expectedHash = hasher(42);
-    int result = VerifyPayload(signature, signatureTimestamp, response);
+    const size_t expectedHash = hasher(42);
+    int result = VerifyPayload(signature, signatureTimestamp, response, clock_offset_seconds_);
     if ((hasher(result ^ 0xA5A5) & 0xFFFF) == (expectedHash & 0xFFFF))
     {
         auto json = response_decoder.parse(response);
@@ -1688,7 +1683,7 @@ std::string generate_random_number() {
 }
 
 void KeyAuth::api::license(std::string key, std::string code) {
-    std::lock_guard<std::recursive_mutex> api_lock(api_mutex_);
+    std::lock_guard<std::recursive_timed_mutex> api_lock(api_mutex_);
     checkInit();
     ScopeWipe wipe_key(key);
     ScopeWipe wipe_code(code);
@@ -1705,8 +1700,8 @@ void KeyAuth::api::license(std::string key, std::string code) {
     auto response = req(data, get_url());
 
     std::hash<int> hasher;
-    int expectedHash = hasher(42);
-    int result = VerifyPayload(signature, signatureTimestamp, response);
+    const size_t expectedHash = hasher(42);
+    int result = VerifyPayload(signature, signatureTimestamp, response, clock_offset_seconds_);
     if ((hasher(result ^ 0xA5A5) & 0xFFFF) == (expectedHash & 0xFFFF))
     {
         auto json = response_decoder.parse(response);
@@ -1744,7 +1739,7 @@ void KeyAuth::api::license(std::string key, std::string code) {
 }
 
 void KeyAuth::api::setvar(std::string var, std::string vardata) {
-    std::lock_guard<std::recursive_mutex> api_lock(api_mutex_);
+    std::lock_guard<std::recursive_timed_mutex> api_lock(api_mutex_);
     checkInit();
     ScopeWipe wipe_var(var);
     ScopeWipe wipe_data(vardata);
@@ -1762,7 +1757,7 @@ void KeyAuth::api::setvar(std::string var, std::string vardata) {
 }
 
 std::string KeyAuth::api::getvar(std::string var) {
-    std::lock_guard<std::recursive_mutex> api_lock(api_mutex_);
+    std::lock_guard<std::recursive_timed_mutex> api_lock(api_mutex_);
     checkInit();
     ScopeWipe wipe_var(var);
 
@@ -1775,8 +1770,8 @@ std::string KeyAuth::api::getvar(std::string var) {
     auto response = req(data, get_url());
 
     std::hash<int> hasher;
-    int expectedHash = hasher(42);
-    int result = VerifyPayload(signature, signatureTimestamp, response);
+    const size_t expectedHash = hasher(42);
+    int result = VerifyPayload(signature, signatureTimestamp, response, clock_offset_seconds_);
     if ((hasher(result ^ 0xA5A5) & 0xFFFF) == (expectedHash & 0xFFFF))
     {
         auto json = response_decoder.parse(response);
@@ -1804,7 +1799,7 @@ std::string KeyAuth::api::getvar(std::string var) {
 }
 
 void KeyAuth::api::ban(std::string reason) {
-    std::lock_guard<std::recursive_mutex> api_lock(api_mutex_);
+    std::lock_guard<std::recursive_timed_mutex> api_lock(api_mutex_);
     checkInit();
     ScopeWipe wipe_reason(reason);
 
@@ -1817,8 +1812,8 @@ void KeyAuth::api::ban(std::string reason) {
     auto response = req(data, get_url());
 
     std::hash<int> hasher;
-    int expectedHash = hasher(42);
-    int result = VerifyPayload(signature, signatureTimestamp, response);
+    const size_t expectedHash = hasher(42);
+    int result = VerifyPayload(signature, signatureTimestamp, response, clock_offset_seconds_);
     if ((hasher(result ^ 0xA5A5) & 0xFFFF) == (expectedHash & 0xFFFF))
     {
         auto json = response_decoder.parse(response);
@@ -1846,7 +1841,7 @@ void KeyAuth::api::ban(std::string reason) {
 }
 
 bool KeyAuth::api::checkblack() {
-    std::lock_guard<std::recursive_mutex> api_lock(api_mutex_);
+    std::lock_guard<std::recursive_timed_mutex> api_lock(api_mutex_);
     checkInit();
 
     std::string hwid = utils::get_hwid();
@@ -1859,8 +1854,8 @@ bool KeyAuth::api::checkblack() {
     auto response = req(data, get_url());
 
     std::hash<int> hasher;
-    int expectedHash = hasher(42);
-    int result = VerifyPayload(signature, signatureTimestamp, response);
+    const size_t expectedHash = hasher(42);
+    int result = VerifyPayload(signature, signatureTimestamp, response, clock_offset_seconds_);
     if ((hasher(result ^ 0xA5A5) & 0xFFFF) == (expectedHash & 0xFFFF))
     {
         auto json = response_decoder.parse(response);
@@ -1885,7 +1880,7 @@ bool KeyAuth::api::checkblack() {
 }
 
 void KeyAuth::api::check(bool check_paid) {
-    std::lock_guard<std::recursive_mutex> api_lock(api_mutex_);
+    std::lock_guard<std::recursive_timed_mutex> api_lock(api_mutex_);
     checkInit();
 
     if (LoggedIn.load() && !local_auth_valid(check_paid, false)) {
@@ -1907,8 +1902,8 @@ void KeyAuth::api::check(bool check_paid) {
     auto response = req(data, endpoint);
 
     std::hash<int> hasher;
-    int expectedHash = hasher(42);
-    int result = VerifyPayload(signature, signatureTimestamp, response);
+    const size_t expectedHash = hasher(42);
+    int result = VerifyPayload(signature, signatureTimestamp, response, clock_offset_seconds_);
     if ((hasher(result ^ 0xA5A5) & 0xFFFF) == (expectedHash & 0xFFFF))
     {
         auto json = response_decoder.parse(response);
@@ -1942,7 +1937,7 @@ void KeyAuth::api::check(bool check_paid) {
 }
 
 std::string KeyAuth::api::var(std::string varid) {
-    std::lock_guard<std::recursive_mutex> api_lock(api_mutex_);
+    std::lock_guard<std::recursive_timed_mutex> api_lock(api_mutex_);
     checkInit();
 
     auto data =
@@ -1954,8 +1949,8 @@ std::string KeyAuth::api::var(std::string varid) {
     auto response = req(data, get_url());
 
     std::hash<int> hasher;
-    int expectedHash = hasher(42);
-    int result = VerifyPayload(signature, signatureTimestamp, response);
+    const size_t expectedHash = hasher(42);
+    int result = VerifyPayload(signature, signatureTimestamp, response, clock_offset_seconds_);
     if ((hasher(result ^ 0xA5A5) & 0xFFFF) == (expectedHash & 0xFFFF))
     {
         auto json = response_decoder.parse(response);
@@ -1983,7 +1978,7 @@ std::string KeyAuth::api::var(std::string varid) {
 }
 
 void KeyAuth::api::log(std::string message) {
-    std::lock_guard<std::recursive_mutex> api_lock(api_mutex_);
+    std::lock_guard<std::recursive_timed_mutex> api_lock(api_mutex_);
     checkInit();
     ScopeWipe wipe_message(message);
 
@@ -2004,7 +1999,7 @@ void KeyAuth::api::log(std::string message) {
 }
 
 std::vector<unsigned char> KeyAuth::api::download(std::string fileid) {
-    std::lock_guard<std::recursive_mutex> api_lock(api_mutex_);
+    std::lock_guard<std::recursive_timed_mutex> api_lock(api_mutex_);
     checkInit();
     ScopeWipe wipe_fileid(fileid);
 
@@ -2042,7 +2037,7 @@ std::vector<unsigned char> KeyAuth::api::download(std::string fileid) {
 
 std::string KeyAuth::api::webhook(std::string id, std::string params, std::string body, std::string contenttype)
 {
-    std::lock_guard<std::recursive_mutex> api_lock(api_mutex_);
+    std::lock_guard<std::recursive_timed_mutex> api_lock(api_mutex_);
     checkInit();
     ScopeWipe wipe_id(id);
     ScopeWipe wipe_params(params);
@@ -2061,8 +2056,8 @@ std::string KeyAuth::api::webhook(std::string id, std::string params, std::strin
     auto response = req(data, get_url());
 
     std::hash<int> hasher;
-    int expectedHash = hasher(42);
-    int result = VerifyPayload(signature, signatureTimestamp, response);
+    const size_t expectedHash = hasher(42);
+    int result = VerifyPayload(signature, signatureTimestamp, response, clock_offset_seconds_);
     if ((hasher(result ^ 0xA5A5) & 0xFFFF) == (expectedHash & 0xFFFF))
     {
         auto json = response_decoder.parse(response);
@@ -2092,7 +2087,7 @@ std::string KeyAuth::api::webhook(std::string id, std::string params, std::strin
 
 std::string KeyAuth::api::fetchonline() 
 {
-    std::lock_guard<std::recursive_mutex> api_lock(api_mutex_);
+    std::lock_guard<std::recursive_timed_mutex> api_lock(api_mutex_);
     checkInit();
 
     auto data =
@@ -2104,8 +2099,8 @@ std::string KeyAuth::api::fetchonline()
     auto response = req(data, get_url());
 
     std::hash<int> hasher;
-    int expectedHash = hasher(42);
-    int result = VerifyPayload(signature, signatureTimestamp, response);
+    const size_t expectedHash = hasher(42);
+    int result = VerifyPayload(signature, signatureTimestamp, response, clock_offset_seconds_);
     if ((hasher(result ^ 0xA5A5) & 0xFFFF) == (expectedHash & 0xFFFF))
     {
         auto json = response_decoder.parse(response);
@@ -2141,7 +2136,7 @@ std::string KeyAuth::api::fetchonline()
 
 void KeyAuth::api::fetchstats()
 {
-    std::lock_guard<std::recursive_mutex> api_lock(api_mutex_);
+    std::lock_guard<std::recursive_timed_mutex> api_lock(api_mutex_);
     checkInit();
 
     auto data =
@@ -2152,8 +2147,8 @@ void KeyAuth::api::fetchstats()
 
     auto response = req(data, get_url());
     std::hash<int> hasher;
-    int expectedHash = hasher(42);
-    int result = VerifyPayload(signature, signatureTimestamp, response);
+    const size_t expectedHash = hasher(42);
+    int result = VerifyPayload(signature, signatureTimestamp, response, clock_offset_seconds_);
     if ((hasher(result ^ 0xA5A5) & 0xFFFF) == (expectedHash & 0xFFFF))
     {
 
@@ -2186,7 +2181,7 @@ void KeyAuth::api::fetchstats()
 
 void KeyAuth::api::forgot(std::string username, std::string email)
 {
-    std::lock_guard<std::recursive_mutex> api_lock(api_mutex_);
+    std::lock_guard<std::recursive_timed_mutex> api_lock(api_mutex_);
     checkInit();
     ScopeWipe wipe_user(username);
     ScopeWipe wipe_email(email);
@@ -2204,7 +2199,7 @@ void KeyAuth::api::forgot(std::string username, std::string email)
 }
 
 void KeyAuth::api::logout() {
-    std::lock_guard<std::recursive_mutex> api_lock(api_mutex_);
+    std::lock_guard<std::recursive_timed_mutex> api_lock(api_mutex_);
     checkInit();
 
     auto data =
@@ -2249,11 +2244,11 @@ void KeyAuth::api::start_ban_monitor(int interval_seconds, bool check_session, s
         while (ban_monitor_running_.load()) {
             bool blacklisted = false;
             try {
-                std::lock_guard<std::recursive_mutex> lock(api_mutex_);
+                std::lock_guard<std::recursive_timed_mutex> lock(api_mutex_);
                 if (check_session) check(false);
                 blacklisted = checkblack();
             } catch (const std::exception& e) {
-                std::lock_guard<std::recursive_mutex> lock(api_mutex_);
+                std::lock_guard<std::recursive_timed_mutex> lock(api_mutex_);
                 response.success = false;
                 response.message = e.what();
             }
@@ -2380,11 +2375,11 @@ void KeyAuth::api::reset_lockout(lockout_state& state)
     state.locked_until = std::chrono::steady_clock::time_point{};
 }
 
-int VerifyPayload(std::string signature, std::string timestamp, std::string body)
+int VerifyPayload(std::string signature, std::string timestamp, std::string body, long long clock_offset_seconds)
 {
     integrity_check();
     const auto now = std::chrono::duration_cast<std::chrono::seconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count();
+        std::chrono::system_clock::now().time_since_epoch()).count() + clock_offset_seconds;
     const auto result = keyauth_detail::verify_payload(signature, timestamp, body,
                                                        get_public_key_hex(), now);
     if (result == keyauth_detail::PayloadResult::timestamp_skew) {
@@ -2400,9 +2395,9 @@ int VerifyPayload(std::string signature, std::string timestamp, std::string body
 // credits https://stackoverflow.com/a/3790661
 static std::string hexDecode(const std::string& hex)
 {
-    int len = hex.length();
+    const size_t len = hex.length();
     std::string newString;
-    for (int i = 0; i < len; i += 2)
+    for (size_t i = 0; i < len; i += 2)
     {
         std::string byte = hex.substr(i, 2);
         char chr = (char)(int)strtol(byte.c_str(), NULL, 16);
@@ -3115,6 +3110,10 @@ KeyAuth::api::~api()
     }
     heartbeat_cv_.notify_all();
     if (heartbeat_thread_.joinable()) heartbeat_thread_.join();
+    if (curl_handle_) {
+        curl_easy_cleanup(static_cast<CURL*>(curl_handle_));
+        curl_handle_ = nullptr;
+    }
     secure_zero(sessionid);
     secure_zero(enckey);
     secure_zero(magic_link_email_);
@@ -3135,7 +3134,7 @@ void KeyAuth::api::start_heartbeat()
                                       [this] { return heartbeat_stop_; })) {
             wait_lock.unlock();
             {
-                std::lock_guard<std::recursive_mutex> lock(api_mutex_);
+                std::lock_guard<std::recursive_timed_mutex> lock(api_mutex_);
                 if (LoggedIn.load()) {
                     try {
                         check(false);
@@ -3157,6 +3156,7 @@ void KeyAuth::api::setDebug(bool value) {
 std::string KeyAuth::api::req(std::string data, const std::string& url) {
     ScopeWipe request_wipe(data);
     response.success = false;
+    response.server_timestamp = 0;
     signature.clear();
     signatureTimestamp.clear();
     // gate requests on integrity checks to reduce bypasses -nigel
@@ -3181,12 +3181,30 @@ std::string KeyAuth::api::req(std::string data, const std::string& url) {
         [&](const std::string& entry) { return keyauth_detail::hostname_matches(host, entry); }))
         throw request_error("API hostname is not allowed.");
 
-    CURL* curl = curl_easy_init();
+    if (!curl_handle_) {
+        curl_handle_ = curl_easy_init();
+    }
+    CURL* curl = static_cast<CURL*>(curl_handle_);
     if (!curl) {
         throw request_error(XorStr("CURL Initialization Failed!"));
     }
+    curl_easy_reset(curl);
 
-    std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl_guard(curl, curl_easy_cleanup);
+    // Keep handle alive across successful requests for HTTP Keep-Alive & TLS session reuse;
+    // reset_curl_handle destroys it on transport failures so a broken socket is never reused.
+    auto reset_curl_handle = [this]() {
+        if (curl_handle_) {
+            curl_easy_cleanup(static_cast<CURL*>(curl_handle_));
+            curl_handle_ = nullptr;
+        }
+    };
+    struct CurlFailureGuard {
+        decltype(reset_curl_handle)& cleanup;
+        bool active = true;
+        void release() { active = false; }
+        void reset() { if (active) { cleanup(); active = false; } }
+        ~CurlFailureGuard() { reset(); }
+    } curl_guard{ reset_curl_handle };
     const std::string operation = data.substr(0, data.find('&')).substr(5);
     const bool is_file_request = operation == "file";
     const bool query_request = is_file_request || keyauth_detail::email_request_uses_get(operation);
@@ -3219,8 +3237,8 @@ std::string KeyAuth::api::req(std::string data, const std::string& url) {
         throw request_error("Could not apply the required API transport policy.");
     if (curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTPS) != CURLE_OK)
         throw request_error("Could not apply the required API transport policy.");
-    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 60L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, connect_timeout_seconds_);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, request_timeout_seconds_);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
 #if LIBCURL_VERSION_NUM >= 0x072200
@@ -3273,11 +3291,9 @@ std::string KeyAuth::api::req(std::string data, const std::string& url) {
         CURLcode code = curl_easy_perform(curl);
         if (response_buffer.exceeded) throw request_error("API response exceeds the configured size limit.");
         if (code != CURLE_OK) {
-            std::string errorMsg = connection_policy.rejected
-                ? "API connection rejected by hostname or address policy."
-                : "CURL Error: " + std::string(curl_easy_strerror(code));
             curl_guard.reset();
-            throw request_error(errorMsg);
+            if (connection_policy.rejected) throw request_error("API connection rejected by hostname or address policy.");
+            throw transport_error("CURL Error: " + std::string(curl_easy_strerror(code)), code);
         }
 
         if (curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_status) != CURLE_OK ||
@@ -3330,7 +3346,7 @@ std::string KeyAuth::api::req(std::string data, const std::string& url) {
     if (sig_ok) {
         int verify_result;
         try {
-            verify_result = VerifyPayload(sig_hex, ts, to_return);
+            verify_result = VerifyPayload(sig_hex, ts, to_return, clock_offset_seconds_);
         } catch (...) {
             curl_guard.reset();
             throw;
@@ -3401,10 +3417,11 @@ std::string KeyAuth::api::req(std::string data, const std::string& url) {
         debugInfo("n/a", "n/a", R"({"response_body":"omitted"})", "n/a");
     }
     // no maximum or minimum response size check. -nigel
-    curl_guard.reset();
+    curl_guard.release();
     secure_zero(data);
     signature = sig_hex;
     signatureTimestamp = ts;
+    response.server_timestamp = keyauth_detail::timestamp_seconds(ts);
     return to_return;
 }
 
@@ -3451,19 +3468,21 @@ void KeyAuth::api::debugInfo(std::string data, std::string url, std::string resp
     // for logging the headers, since response is not avaliable there
     if (response != "n/a") {
         //turn response into json
-        nlohmann::json responses = nlohmann::json::parse(response);
-        RedactField(responses, "sessionid");
-        RedactField(responses, "ownerid");
-        RedactField(responses, "app");
-        RedactField(responses, "name");
-        RedactField(responses, "contents");
-        RedactField(responses, "key");
-        RedactField(responses, "username");
-        RedactField(responses, "password");
-        RedactField(responses, "version");
-        RedactField(responses, "fileid");
-        RedactField(responses, "webhooks");
-        redacted_response = responses.dump();
+        nlohmann::json responses = nlohmann::json::parse(response, nullptr, false);
+        if (!responses.is_discarded() && responses.is_object()) {
+            RedactField(responses, "sessionid");
+            RedactField(responses, "ownerid");
+            RedactField(responses, "app");
+            RedactField(responses, "name");
+            RedactField(responses, "contents");
+            RedactField(responses, "key");
+            RedactField(responses, "username");
+            RedactField(responses, "password");
+            RedactField(responses, "version");
+            RedactField(responses, "fileid");
+            RedactField(responses, "webhooks");
+            redacted_response = responses.dump();
+        }
     }
 
     std::string redacted_data = "n/a";
@@ -3510,9 +3529,7 @@ void KeyAuth::api::debugInfo(std::string data, std::string url, std::string resp
 
     TCHAR* filename_only = PathFindFileName(filename);
 
-    std::wstring filenameOnlyString(filename_only);
-
-    std::string filenameOnly(filenameOnlyString.begin(), filenameOnlyString.end());
+    std::string filenameOnly = wide_to_utf8(filename_only);
 
     ///////////////////////
 
@@ -3640,18 +3657,4 @@ void integrity_check() {
     // PE bytes and page permissions change legitimately under the Windows loader,
     // instrumentation and OS hotpatching. Authentication uses signed API replies.
     (void)get_public_key_hex();
-}
-
-// Clean up seed data (file and registry key)
-void cleanUpSeedData(const std::string& seed) {
-
-    // Clean up the seed file
-    std::string file_path = "C:\\ProgramData\\" + seed;
-    if (std::filesystem::exists(file_path)) {
-        std::filesystem::remove(file_path);
-    }
-
-    // Clean up the seed registry entry
-    std::string regPath = "Software\\" + seed;
-    RegDeleteKeyA(HKEY_CURRENT_USER, regPath.c_str()); 
 }
